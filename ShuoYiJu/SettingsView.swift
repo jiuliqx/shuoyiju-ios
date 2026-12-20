@@ -115,8 +115,8 @@ struct SettingsView: View {
 
     private var manageSection: some View {
         Section("闹钟与提醒") {
-            NavigationLink("管理已设定的闹钟/提醒") {
-                PendingView()
+            NavigationLink("管理我的任务") {
+                TaskManagementView()
             }
         }
     }

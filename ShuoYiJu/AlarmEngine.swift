@@ -18,12 +18,17 @@ final class AlarmEngine: NSObject, ObservableObject, UNUserNotificationCenterDel
     @Published var ringingAlarm: ScheduledAlarm?
     @Published private(set) var notificationAuthorized = false
     @Published private(set) var criticalAlertsEnabled = false
+    /// 首页/管理页展示的全部任务（闹钟、定时、提醒）。
+    @Published private(set) var tasks: [TaskRecord] = []
+    /// 任务操作失败时的提示。
+    @Published var taskActionMessage: String?
 
     // MARK: - 私有状态
 
     private let center = UNUserNotificationCenter.current()
     private let defaults = UserDefaults.standard
     private let alarmsKey = "shuoyiju.pendingAlarms"
+    private let tasksKey = "shuoyiju.tasks"
 
     private let alarmSound = UNNotificationSound(named: UNNotificationSoundName("alarm.wav"))
     private let alarmCategory = "SHUOYIJU_ALARM"
@@ -91,6 +96,9 @@ final class AlarmEngine: NSObject, ObservableObject, UNUserNotificationCenterDel
         }
 
         loadAlarms()
+        loadTasks()
+        migrateLegacyEngineAlarms()
+        migrateLegacyNotificationTasks()
         requestNotificationAuthorization(completion: nil)
 
         NotificationCenter.default.addObserver(
@@ -114,6 +122,7 @@ final class AlarmEngine: NSObject, ObservableObject, UNUserNotificationCenterDel
         refreshAuthorization()
         syncAudioSession()
         fireDueAlarms()
+        markExpiredTasks()
     }
 
     @objc private func handleInterruption(_ notification: Notification) {
@@ -224,80 +233,28 @@ final class AlarmEngine: NSObject, ObservableObject, UNUserNotificationCenterDel
         }
         let label = labelText(action.label, fallback: "闹钟")
         let repeatDays = normalizeWeekdays(action.repeatWeekdays)
-
-        let fireDate: Date
-        if repeatDays.isEmpty {
-            guard let date = resolveDate(hour: time.hour, minute: time.minute, dateString: action.date) else {
+        var fixedDate: Date?
+        if repeatDays.isEmpty, let dateString = cleaned(action.date) {
+            guard let date = resolveDate(hour: time.hour, minute: time.minute, dateString: dateString) else {
                 completion(failure("这个时间已经过去，或者日期无法识别"))
                 return
             }
-            fireDate = date
-        } else {
-            guard let date = nextRepeatingDate(hour: time.hour, minute: time.minute, weekdays: repeatDays, after: Date()) else {
-                completion(failure("无法计算重复日期"))
-                return
-            }
-            fireDate = date
+            fixedDate = date
         }
-
-        let title = "闹钟 \(String(format: "%02d:%02d", time.hour, time.minute))"
-        let repeatDescription = self.repeatDescription(repeatDays)
-        let repeatSuffix = repeatDescription.isEmpty ? "" : " · \(repeatDescription)"
-        let context = displayDateFormatter.string(from: fireDate) + repeatSuffix
-
-        switch mode {
-        case .shortcut:
-            let payload = shortcutPayload(for: fireDate)
-            let repeatNote = repeatDays.isEmpty ? "" : "（快捷指令只设下一次；重复闹钟请改用通知或应用内模式）"
-            let shortcutName = SettingsStore.shared.effectiveShortcutName
-            completion(TaskOutcome(
-                icon: "clock",
-                title: title,
-                detail: "快捷指令模式：点下方按钮，用「\(shortcutName)」设到 \(context)\(repeatNote)",
-                succeeded: true,
-                shortcutPayload: payload
-            ))
-
-        case .notification:
-            let id = UUID().uuidString
-            scheduleNotificationAlarm(
-                id: id,
-                title: title,
-                label: label,
-                hour: time.hour,
-                minute: time.minute,
-                fireDate: fireDate,
-                repeatDays: repeatDays
-            ) { [weak self] error in
-                if let error = error {
-                    completion(self?.failure("通知排定失败：\(error.localizedDescription)") ?? TaskOutcome(icon: "exclamationmark.triangle.fill", title: "未执行", detail: "通知排定失败", succeeded: false))
-                } else {
-                    completion(TaskOutcome(
-                        icon: "bell.badge",
-                        title: title,
-                        detail: "本地通知已排定 · \(context) · \(label)",
-                        succeeded: true
-                    ))
-                }
+        let record = TaskRecord(
+            kind: .alarm,
+            label: label,
+            mode: mode,
+            hour: time.hour,
+            minute: time.minute,
+            repeatWeekdays: repeatDays,
+            fixedDate: fixedDate
+        )
+        scheduleRecord(record) { [weak self] scheduled, outcome in
+            if outcome.succeeded {
+                self?.upsertTask(scheduled)
             }
-
-        case .audio, .callkit:
-            _ = enqueueInAppOccurrence(label: label, mode: mode, date: fireDate, repeatDays: repeatDays, title: title)
-            if mode == .callkit {
-                completion(TaskOutcome(
-                    icon: "phone.fill",
-                    title: title,
-                    detail: "来电式闹钟已排定 · \(context) · \(label)。请保持 App 在后台；若 App 被杀，约 15 秒后用通知兜底",
-                    succeeded: true
-                ))
-            } else {
-                completion(TaskOutcome(
-                    icon: "alarm.fill",
-                    title: title,
-                    detail: "应用内响铃已排定 · \(context) · \(label)。请保持 App 在后台，否则只能靠约 8 秒后的备用通知",
-                    succeeded: true
-                ))
-            }
+            completion(outcome)
         }
     }
 
@@ -308,48 +265,19 @@ final class AlarmEngine: NSObject, ObservableObject, UNUserNotificationCenterDel
         }
         let total = max(1, min(requested, 86400))
         let label = labelText(action.label, fallback: "计时")
-        let durationText = formatDuration(total)
-        let fireDate = Date().addingTimeInterval(TimeInterval(total))
-
-        switch mode {
-        case .notification, .shortcut:
-            let id = UUID().uuidString
-            let content = makeContent(
-                title: "计时结束",
-                body: label,
-                sound: alarmSound,
-                category: alarmCategory,
-                kind: "timer",
-                mode: nil,
-                label: label,
-                displayTime: nil,
-                groupID: id
-            )
-            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: TimeInterval(total), repeats: false)
-            let request = UNNotificationRequest(identifier: id, content: content, trigger: trigger)
-            center.add(request) { [weak self] error in
-                if let error = error {
-                    completion(self?.failure("计时通知排定失败：\(error.localizedDescription)") ?? TaskOutcome(icon: "exclamationmark.triangle.fill", title: "未执行", detail: "计时通知排定失败", succeeded: false))
-                } else {
-                    let prefix = mode == .shortcut ? "快捷指令模式不支持计时，已改用本地通知" : "计时通知已排定"
-                    completion(TaskOutcome(
-                        icon: "timer",
-                        title: "计时 \(durationText)",
-                        detail: "\(prefix) · \(durationText)后 · \(label)",
-                        succeeded: true
-                    ))
-                }
+        let effectiveMode: AlarmMode = mode == .shortcut ? .notification : mode
+        let record = TaskRecord(
+            kind: .timer,
+            label: label,
+            mode: effectiveMode,
+            durationSeconds: total,
+            nextFireDate: Date().addingTimeInterval(TimeInterval(total))
+        )
+        scheduleRecord(record) { [weak self] scheduled, outcome in
+            if outcome.succeeded {
+                self?.upsertTask(scheduled)
             }
-
-        case .audio, .callkit:
-            _ = enqueueInAppOccurrence(label: label, mode: mode, date: fireDate, repeatDays: [], title: "计时结束")
-            let modeText = mode == .callkit ? "来电式计时已排定（需要 App 在后台）" : "应用内计时已排定（需要 App 在后台）"
-            completion(TaskOutcome(
-                icon: "timer",
-                title: "计时 \(durationText)",
-                detail: "\(modeText) · \(displayDateFormatter.string(from: fireDate)) · \(label)",
-                succeeded: true
-            ))
+            completion(outcome)
         }
     }
 
@@ -364,37 +292,666 @@ final class AlarmEngine: NSObject, ObservableObject, UNUserNotificationCenterDel
         }
         let title = labelText(action.title, fallback: "提醒")
         let note = cleaned(action.note).map { String($0.prefix(200)) }
-        let id = UUID().uuidString
-        let content = makeContent(
-            title: title,
-            body: note ?? "提醒",
-            sound: UNNotificationSound.default,
-            category: reminderCategory,
-            kind: "reminder",
-            mode: nil,
+        let record = TaskRecord(
+            kind: .reminder,
             label: title,
-            displayTime: nil,
-            groupID: id
+            note: note,
+            mode: .notification,
+            reminderDate: date,
+            nextFireDate: date
         )
-        let components = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
-        let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
-        let request = UNNotificationRequest(identifier: id, content: content, trigger: trigger)
-        center.add(request) { [weak self] error in
-            if let error = error {
-                completion(self?.failure("提醒排定失败：\(error.localizedDescription)") ?? TaskOutcome(icon: "exclamationmark.triangle.fill", title: "未执行", detail: "提醒排定失败", succeeded: false))
-            } else {
-                completion(TaskOutcome(
-                    icon: "bell",
-                    title: title,
-                    detail: "提醒已排定 · \(self?.displayDateFormatter.string(from: date) ?? "")",
-                    succeeded: true
-                ))
+        scheduleRecord(record) { [weak self] scheduled, outcome in
+            if outcome.succeeded {
+                self?.upsertTask(scheduled)
             }
+            completion(outcome)
         }
     }
 
     private func failure(_ message: String) -> TaskOutcome {
         TaskOutcome(icon: "exclamationmark.triangle.fill", title: "未执行", detail: message, succeeded: false)
+    }
+
+    // MARK: - 任务管理与持久化
+
+    private func saveTasks() {
+        if let data = try? JSONEncoder().encode(tasks) {
+            defaults.set(data, forKey: tasksKey)
+        }
+    }
+
+    private func loadTasks() {
+        guard let data = defaults.data(forKey: tasksKey),
+              let saved = try? JSONDecoder().decode([TaskRecord].self, from: data) else {
+            return
+        }
+        tasks = saved
+    }
+
+    private func upsertTask(_ task: TaskRecord) {
+        onMain { [weak self] in
+            guard let self = self else { return }
+            if let index = self.tasks.firstIndex(where: { $0.id == task.id }) {
+                self.tasks[index] = task
+            } else {
+                self.tasks.append(task)
+            }
+            self.saveTasks()
+        }
+    }
+
+    private func taskIndex(_ id: String) -> Int? {
+        tasks.firstIndex { $0.id == id }
+    }
+
+    func refreshTaskStates() {
+        onMain { [weak self] in
+            self?.markExpiredTasks()
+        }
+    }
+
+    func clearTaskActionMessage() {
+        taskActionMessage = nil
+    }
+
+    private func markExpiredTasks() {
+        let now = Date()
+        var changed = false
+        for index in tasks.indices {
+            guard tasks[index].enabled else { continue }
+            let task = tasks[index]
+            if task.kind == .alarm && task.isRepeating { continue }
+            if task.mode == .shortcut && task.kind == .alarm { continue }
+            if let next = task.nextFireDate, next <= now {
+                tasks[index].enabled = false
+                tasks[index].updatedAt = now
+                changed = true
+            }
+        }
+        if changed {
+            saveTasks()
+        }
+    }
+
+    /// 把一条 TaskRecord 落地到通知中心或应用内引擎。调用前应先撤销旧排定。
+    private func scheduleRecord(_ record: TaskRecord, completion: @escaping (TaskRecord, TaskOutcome) -> Void) {
+        switch record.kind {
+        case .alarm:
+            guard let hour = record.hour, let minute = record.minute else {
+                completion(record, failure("闹钟时间无效"))
+                return
+            }
+            let repeatDays = normalizeWeekdays(record.repeatWeekdays)
+            var updated = record
+            updated.repeatWeekdays = repeatDays
+            let fireDate: Date
+            if repeatDays.isEmpty {
+                if let fixed = updated.fixedDate, fixed > Date() {
+                    fireDate = fixed
+                } else {
+                    guard let next = resolveDate(hour: hour, minute: minute, dateString: nil) else {
+                        completion(record, failure("无法计算下一次闹钟时间"))
+                        return
+                    }
+                    fireDate = next
+                }
+                updated.fixedDate = fireDate
+            } else {
+                guard let next = nextRepeatingDate(hour: hour, minute: minute, weekdays: repeatDays, after: Date()) else {
+                    completion(record, failure("无法计算重复日期"))
+                    return
+                }
+                fireDate = next
+                updated.fixedDate = nil
+            }
+            updated.nextFireDate = fireDate
+            updated.enabled = true
+            let title = "闹钟 \(String(format: "%02d:%02d", hour, minute))"
+            let repeatDescription = self.repeatDescription(repeatDays)
+            let repeatSuffix = repeatDescription.isEmpty ? "" : " · \(repeatDescription)"
+            let context = displayDateFormatter.string(from: fireDate) + repeatSuffix
+            let label = updated.label
+
+            switch updated.mode {
+            case .shortcut:
+                updated.notificationIDs = []
+                let payload = shortcutPayload(for: fireDate)
+                let repeatNote = repeatDays.isEmpty ? "" : "（快捷指令只设下一次；重复闹钟请改用通知或应用内模式）"
+                let shortcutName = SettingsStore.shared.effectiveShortcutName
+                let outcome = TaskOutcome(
+                    icon: "clock",
+                    title: title,
+                    detail: "快捷指令模式：点下方按钮，用「\(shortcutName)」设到 \(context)\(repeatNote)",
+                    succeeded: true,
+                    shortcutPayload: payload
+                )
+                completion(updated, outcome)
+
+            case .notification:
+                scheduleNotificationAlarm(
+                    id: updated.id,
+                    groupID: updated.id,
+                    title: title,
+                    label: label,
+                    hour: hour,
+                    minute: minute,
+                    fireDate: fireDate,
+                    repeatDays: repeatDays
+                ) { [weak self] error in
+                    DispatchQueue.main.async {
+                        guard let self = self else { return }
+                        if let error = error {
+                            var failed = updated
+                            failed.enabled = false
+                            failed.notificationIDs = []
+                            completion(failed, self.failure("通知排定失败：\(error.localizedDescription)"))
+                        } else {
+                            updated.notificationIDs = repeatDays.isEmpty ? [updated.id] : repeatDays.map { "\(updated.id).w\($0)" }
+                            let outcome = TaskOutcome(
+                                icon: "bell.badge",
+                                title: title,
+                                detail: "本地通知已排定 · \(context) · \(label)",
+                                succeeded: true
+                            )
+                            completion(updated, outcome)
+                        }
+                    }
+                }
+
+            case .audio, .callkit:
+                _ = enqueueInAppOccurrence(
+                    label: label,
+                    mode: updated.mode,
+                    date: fireDate,
+                    repeatDays: repeatDays,
+                    title: title,
+                    taskID: updated.id,
+                    kind: .alarm
+                )
+                updated.notificationIDs = []
+                let detail: String
+                if updated.mode == .callkit {
+                    detail = "来电式闹钟已排定 · \(context) · \(label)。请保持 App 在后台；若 App 被杀，约 15 秒后用通知兜底"
+                } else {
+                    detail = "应用内响铃已排定 · \(context) · \(label)。请保持 App 在后台，否则只能靠约 8 秒后的备用通知"
+                }
+                let icon = updated.mode == .callkit ? "phone.fill" : "alarm.fill"
+                completion(updated, TaskOutcome(icon: icon, title: title, detail: detail, succeeded: true))
+            }
+
+        case .timer:
+            let duration = max(1, min(record.durationSeconds ?? 60, 86400))
+            var updated = record
+            updated.durationSeconds = duration
+            let fireDate: Date
+            if let next = updated.nextFireDate, next > Date() {
+                fireDate = next
+            } else {
+                fireDate = Date().addingTimeInterval(TimeInterval(duration))
+            }
+            updated.nextFireDate = fireDate
+            updated.enabled = true
+            let label = updated.label
+            let durationText = formatDuration(duration)
+
+            if updated.mode == .notification || updated.mode == .shortcut {
+                let content = makeContent(
+                    title: "计时结束",
+                    body: label,
+                    sound: alarmSound,
+                    category: alarmCategory,
+                    kind: "timer",
+                    mode: nil,
+                    label: label,
+                    displayTime: nil,
+                    groupID: updated.id
+                )
+                let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(1, fireDate.timeIntervalSinceNow), repeats: false)
+                let request = UNNotificationRequest(identifier: updated.id, content: content, trigger: trigger)
+                center.add(request) { [weak self] error in
+                    DispatchQueue.main.async {
+                        guard let self = self else { return }
+                        if let error = error {
+                            var failed = updated
+                            failed.enabled = false
+                            failed.notificationIDs = []
+                            completion(failed, self.failure("计时通知排定失败：\(error.localizedDescription)"))
+                        } else {
+                            updated.notificationIDs = [updated.id]
+                            let outcome = TaskOutcome(
+                                icon: "timer",
+                                title: "计时 \(durationText)",
+                                detail: "计时通知已排定 · \(durationText)后 · \(label)",
+                                succeeded: true
+                            )
+                            completion(updated, outcome)
+                        }
+                    }
+                }
+            } else {
+                _ = enqueueInAppOccurrence(
+                    label: label,
+                    mode: updated.mode,
+                    date: fireDate,
+                    repeatDays: [],
+                    title: "计时结束",
+                    taskID: updated.id,
+                    kind: .timer
+                )
+                updated.notificationIDs = []
+                let modeText = updated.mode == .callkit ? "来电式计时已排定（需要 App 在后台）" : "应用内计时已排定（需要 App 在后台）"
+                let outcome = TaskOutcome(
+                    icon: "timer",
+                    title: "计时 \(durationText)",
+                    detail: "\(modeText) · \(displayDateFormatter.string(from: fireDate)) · \(label)",
+                    succeeded: true
+                )
+                completion(updated, outcome)
+            }
+
+        case .reminder:
+            guard let date = record.reminderDate, date > Date() else {
+                completion(record, failure("提醒时间已经过去"))
+                return
+            }
+            var updated = record
+            updated.nextFireDate = date
+            updated.enabled = true
+            let title = updated.label
+            let content = makeContent(
+                title: title,
+                body: updated.note ?? "提醒",
+                sound: UNNotificationSound.default,
+                category: reminderCategory,
+                kind: "reminder",
+                mode: nil,
+                label: title,
+                displayTime: nil,
+                groupID: updated.id
+            )
+            let components = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+            let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
+            let request = UNNotificationRequest(identifier: updated.id, content: content, trigger: trigger)
+            center.add(request) { [weak self] error in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    if let error = error {
+                        var failed = updated
+                        failed.enabled = false
+                        failed.notificationIDs = []
+                        completion(failed, self.failure("提醒排定失败：\(error.localizedDescription)"))
+                    } else {
+                        updated.notificationIDs = [updated.id]
+                        let outcome = TaskOutcome(
+                            icon: "bell",
+                            title: title,
+                            detail: "提醒已排定 · \(self.displayDateFormatter.string(from: date))",
+                            succeeded: true
+                        )
+                        completion(updated, outcome)
+                    }
+                }
+            }
+        }
+    }
+
+    private func cancelScheduledArtifacts(for task: TaskRecord) {
+        var ids = Set(task.notificationIDs)
+        if task.kind == .alarm && task.isRepeating {
+            for day in task.repeatWeekdays {
+                ids.insert("\(task.id).w\(day)")
+            }
+        } else {
+            ids.insert(task.id)
+        }
+        if !ids.isEmpty {
+            let list = Array(ids)
+            center.removePendingNotificationRequests(withIdentifiers: list)
+            center.removeDeliveredNotifications(withIdentifiers: list)
+        }
+
+        let matched = pendingAlarms.filter { $0.taskID == task.id }
+        for alarm in matched {
+            removePendingNotifications(for: alarm)
+        }
+        pendingAlarms.removeAll { $0.taskID == task.id }
+
+        let queued = queuedAlarms.filter { $0.taskID == task.id }
+        for alarm in queued {
+            removePendingNotifications(for: alarm)
+        }
+        queuedAlarms.removeAll { $0.taskID == task.id }
+
+        if let ringing = ringingAlarm, ringing.taskID == task.id {
+            stopRinging(snooze: false)
+        }
+
+        saveAlarms()
+        armTimer()
+        syncAudioSession()
+    }
+
+    private func prepareForReschedule(_ original: TaskRecord) -> TaskRecord? {
+        var task = original
+        switch task.kind {
+        case .alarm:
+            if task.repeatWeekdays.isEmpty, let fixed = task.fixedDate, fixed <= Date() {
+                task.fixedDate = nil
+            }
+        case .timer:
+            let duration = max(1, min(task.durationSeconds ?? 60, 86400))
+            task.durationSeconds = duration
+            task.nextFireDate = Date().addingTimeInterval(TimeInterval(duration))
+        case .reminder:
+            if let date = task.reminderDate {
+                if date <= Date() {
+                    let components = Calendar.current.dateComponents([.hour, .minute], from: date)
+                    task.reminderDate = Calendar.current.nextDate(
+                        after: Date(),
+                        matching: DateComponents(hour: components.hour, minute: components.minute),
+                        matchingPolicy: .nextTime
+                    )
+                }
+            } else {
+                return nil
+            }
+            task.nextFireDate = task.reminderDate
+        }
+        task.enabled = true
+        task.updatedAt = Date()
+        return task
+    }
+
+    private func fireDateForTask(_ task: TaskRecord) -> Date? {
+        switch task.kind {
+        case .alarm:
+            guard let hour = task.hour, let minute = task.minute else { return nil }
+            if task.repeatWeekdays.isEmpty {
+                if let fixed = task.fixedDate, fixed > Date() {
+                    return fixed
+                }
+                return resolveDate(hour: hour, minute: minute, dateString: nil)
+            }
+            return nextRepeatingDate(hour: hour, minute: minute, weekdays: task.repeatWeekdays, after: Date())
+        case .timer:
+            let duration = max(1, min(task.durationSeconds ?? 60, 86400))
+            return Date().addingTimeInterval(TimeInterval(duration))
+        case .reminder:
+            return task.reminderDate
+        }
+    }
+
+    private func rescheduleTask(_ task: TaskRecord, completion: ((Bool) -> Void)? = nil) {
+        var prepared = task
+        prepared.enabled = true
+        prepared.updatedAt = Date()
+        scheduleRecord(prepared) { [weak self] scheduled, outcome in
+            guard let self = self else {
+                completion?(false)
+                return
+            }
+            if outcome.succeeded {
+                self.upsertTask(scheduled)
+                completion?(true)
+            } else {
+                var failed = prepared
+                failed.enabled = false
+                failed.notificationIDs = []
+                failed.updatedAt = Date()
+                self.upsertTask(failed)
+                self.taskActionMessage = outcome.detail
+                completion?(false)
+            }
+        }
+    }
+
+    func setTaskEnabled(id: String, enabled: Bool) {
+        onMain { [weak self] in
+            guard let self = self, let index = self.taskIndex(id) else { return }
+            self.taskActionMessage = nil
+            let task = self.tasks[index]
+            if task.mode == .shortcut && task.kind == .alarm {
+                self.taskActionMessage = "快捷指令闹钟需要在系统时钟 App 中管理"
+                return
+            }
+            if !enabled {
+                self.cancelScheduledArtifacts(for: task)
+                var updated = task
+                updated.enabled = false
+                updated.notificationIDs = []
+                updated.updatedAt = Date()
+                self.upsertTask(updated)
+                return
+            }
+            guard let prepared = self.prepareForReschedule(task) else {
+                self.taskActionMessage = "无法重新排定这个任务"
+                return
+            }
+            self.cancelScheduledArtifacts(for: task)
+            self.rescheduleTask(prepared, completion: nil)
+        }
+    }
+
+    func rerunTask(id: String) {
+        onMain { [weak self] in
+            guard let self = self, let index = self.taskIndex(id) else { return }
+            self.taskActionMessage = nil
+            let task = self.tasks[index]
+            if task.mode == .shortcut && task.kind == .alarm {
+                guard let prepared = self.prepareForReschedule(task), let date = self.fireDateForTask(prepared) else {
+                    self.taskActionMessage = "无法计算下一次快捷指令时间"
+                    return
+                }
+                var updated = prepared
+                updated.nextFireDate = date
+                if updated.repeatWeekdays.isEmpty {
+                    updated.fixedDate = date
+                } else {
+                    updated.fixedDate = nil
+                }
+                updated.enabled = true
+                updated.notificationIDs = []
+                self.cancelScheduledArtifacts(for: task)
+                self.upsertTask(updated)
+                self.openShortcut(payload: self.shortcutPayload(for: date))
+                return
+            }
+            guard let prepared = self.prepareForReschedule(task) else {
+                self.taskActionMessage = "无法重新排定这个任务"
+                return
+            }
+            self.cancelScheduledArtifacts(for: task)
+            self.rescheduleTask(prepared, completion: nil)
+        }
+    }
+
+    func updateTask(_ task: TaskRecord, completion: ((Bool) -> Void)? = nil) {
+        onMain { [weak self] in
+            guard let self = self, let index = self.taskIndex(task.id) else {
+                completion?(false)
+                return
+            }
+            self.taskActionMessage = nil
+            let old = self.tasks[index]
+            var updated = task
+            updated.updatedAt = Date()
+            self.cancelScheduledArtifacts(for: old)
+            if !updated.enabled {
+                updated.notificationIDs = []
+                self.upsertTask(updated)
+                completion?(true)
+                return
+            }
+            if updated.mode == .shortcut && updated.kind == .alarm {
+                guard let prepared = self.prepareForReschedule(updated), let date = self.fireDateForTask(prepared) else {
+                    self.taskActionMessage = "无法计算下一次快捷指令时间"
+                    completion?(false)
+                    return
+                }
+                var scheduled = prepared
+                scheduled.nextFireDate = date
+                if scheduled.repeatWeekdays.isEmpty {
+                    scheduled.fixedDate = date
+                } else {
+                    scheduled.fixedDate = nil
+                }
+                scheduled.enabled = true
+                scheduled.notificationIDs = []
+                self.upsertTask(scheduled)
+                self.openShortcut(payload: self.shortcutPayload(for: date))
+                completion?(true)
+                return
+            }
+            guard let prepared = self.prepareForReschedule(updated) else {
+                self.taskActionMessage = "无法重新排定这个任务"
+                self.upsertTask(updated)
+                completion?(false)
+                return
+            }
+            self.rescheduleTask(prepared, completion: completion)
+        }
+    }
+
+    func deleteTask(id: String) {
+        onMain { [weak self] in
+            guard let self = self, let index = self.taskIndex(id) else { return }
+            self.taskActionMessage = nil
+            let task = self.tasks[index]
+            self.cancelScheduledArtifacts(for: task)
+            self.tasks.remove(at: index)
+            self.saveTasks()
+        }
+    }
+
+    // MARK: - 旧版本任务迁移
+
+    private func migrateLegacyEngineAlarms() {
+        var alarmsChanged = false
+        for index in pendingAlarms.indices {
+            if let taskID = pendingAlarms[index].taskID, tasks.contains(where: { $0.id == taskID }) {
+                continue
+            }
+            let alarm = pendingAlarms[index]
+            let taskID = alarm.taskID ?? UUID().uuidString
+            pendingAlarms[index].taskID = taskID
+            alarmsChanged = true
+            if tasks.contains(where: { $0.id == taskID }) {
+                continue
+            }
+            let components = Calendar.current.dateComponents([.hour, .minute], from: alarm.date)
+            let kind = alarm.kind ?? .alarm
+            var record = TaskRecord(
+                id: taskID,
+                kind: kind,
+                label: alarm.label,
+                mode: alarm.mode,
+                enabled: true,
+                hour: components.hour,
+                minute: components.minute,
+                repeatWeekdays: alarm.repeatWeekdays,
+                fixedDate: alarm.repeatWeekdays.isEmpty ? alarm.date : nil,
+                nextFireDate: alarm.date
+            )
+            if kind == .timer {
+                record.durationSeconds = 60
+            }
+            tasks.append(record)
+        }
+        if alarmsChanged {
+            saveAlarms()
+            saveTasks()
+        }
+    }
+
+    private func migrateLegacyNotificationTasks() {
+        center.getPendingNotificationRequests { [weak self] requests in
+            DispatchQueue.main.async {
+                self?.mergeLegacyNotificationRequests(requests)
+            }
+        }
+    }
+
+    private func mergeLegacyNotificationRequests(_ requests: [UNNotificationRequest]) {
+        let relevant = requests.filter { request in
+            let kind = request.content.userInfo[UserInfoKey.kind] as? String ?? ""
+            if request.identifier.hasPrefix("snooze-") { return false }
+            return kind == "alarm" || kind == "timer" || kind == "reminder"
+        }
+        let grouped = Dictionary(grouping: relevant) { request -> String in
+            if let groupID = request.content.userInfo[UserInfoKey.group] as? String {
+                return groupID
+            }
+            return request.identifier
+        }
+        var changed = false
+        for (groupID, groupRequests) in grouped {
+            if tasks.contains(where: { $0.id == groupID }) {
+                continue
+            }
+            guard let first = groupRequests.first else { continue }
+            let content = first.content
+            let kindString = content.userInfo[UserInfoKey.kind] as? String ?? ""
+            guard let kind = TaskKind(rawValue: kindString) else { continue }
+            let triggers = groupRequests.compactMap { $0.trigger as? UNCalendarNotificationTrigger }
+            let intervalTriggers = groupRequests.compactMap { $0.trigger as? UNTimeIntervalNotificationTrigger }
+            var record = TaskRecord(
+                id: groupID,
+                kind: kind,
+                label: content.body.isEmpty ? kind.title : content.body,
+                mode: .notification,
+                enabled: true,
+                notificationIDs: groupRequests.map { $0.identifier }
+            )
+            switch kind {
+            case .alarm:
+                let repeating = triggers.filter { $0.repeats }
+                if let firstRepeating = repeating.first {
+                    let days = Set(repeating.compactMap { trigger -> Int? in
+                        guard let weekday = trigger.dateComponents.weekday else { return nil }
+                        return ourWeekday(fromCalendar: weekday)
+                    }).sorted()
+                    record.hour = firstRepeating.dateComponents.hour
+                    record.minute = firstRepeating.dateComponents.minute
+                    record.repeatWeekdays = days
+                    record.fixedDate = nil
+                    record.nextFireDate = record.nextRepeatingOccurrence()
+                } else if let trigger = triggers.first {
+                    let components = trigger.dateComponents
+                    let fireDate = trigger.nextTriggerDate() ?? Calendar.current.date(from: components)
+                    record.hour = components.hour
+                    record.minute = components.minute
+                    record.fixedDate = fireDate
+                    record.nextFireDate = fireDate
+                    record.repeatWeekdays = []
+                }
+                record.label = content.body.isEmpty ? "闹钟" : content.body
+            case .timer:
+                if let trigger = intervalTriggers.first {
+                    record.durationSeconds = max(1, Int(trigger.timeInterval.rounded()))
+                    record.nextFireDate = trigger.nextTriggerDate()
+                } else if let trigger = triggers.first, let fireDate = trigger.nextTriggerDate() {
+                    record.durationSeconds = max(1, Int(fireDate.timeIntervalSinceNow.rounded()))
+                    record.nextFireDate = fireDate
+                }
+                record.label = content.body.isEmpty ? "计时" : content.body
+            case .reminder:
+                record.label = content.title
+                record.note = content.body == "提醒" ? nil : content.body
+                if let trigger = triggers.first {
+                    record.reminderDate = trigger.nextTriggerDate() ?? Calendar.current.date(from: trigger.dateComponents)
+                    record.nextFireDate = record.reminderDate
+                }
+            }
+            tasks.append(record)
+            changed = true
+        }
+        if changed {
+            saveTasks()
+        }
+    }
+
+    private func ourWeekday(fromCalendar weekday: Int) -> Int {
+        weekday == 1 ? 7 : weekday - 1
     }
 
     // MARK: - 通知排定
@@ -439,6 +996,7 @@ final class AlarmEngine: NSObject, ObservableObject, UNUserNotificationCenterDel
     /// 给「本地通知」模式排定闹钟。重复闹钟会为每个星期几各排一条每周重复的通知。
     private func scheduleNotificationAlarm(
         id: String,
+        groupID: String,
         title: String,
         label: String,
         hour: Int,
@@ -447,7 +1005,6 @@ final class AlarmEngine: NSObject, ObservableObject, UNUserNotificationCenterDel
         repeatDays: [Int],
         completion: @escaping (Error?) -> Void
     ) {
-        let groupID = UUID().uuidString
         let content = makeContent(
             title: title,
             body: label,
@@ -518,7 +1075,9 @@ final class AlarmEngine: NSObject, ObservableObject, UNUserNotificationCenterDel
         mode: AlarmMode,
         date: Date,
         repeatDays: [Int],
-        title: String
+        title: String,
+        taskID: String? = nil,
+        kind: TaskKind? = nil
     ) -> ScheduledAlarm {
         let id = UUID().uuidString
         var silentID: String?
@@ -565,7 +1124,9 @@ final class AlarmEngine: NSObject, ObservableObject, UNUserNotificationCenterDel
             mode: mode,
             repeatWeekdays: repeatDays,
             silentNotificationID: silentID,
-            backupNotificationID: backupID
+            backupNotificationID: backupID,
+            taskID: taskID,
+            kind: kind
         )
         pendingAlarms.append(alarm)
         saveAlarms()
@@ -622,7 +1183,7 @@ final class AlarmEngine: NSObject, ObservableObject, UNUserNotificationCenterDel
             let minute = components.minute ?? 0
             guard let next = nextRepeatingDate(hour: hour, minute: minute, weekdays: alarm.repeatWeekdays, after: now) else { continue }
             let title = "闹钟 \(String(format: "%02d:%02d", hour, minute))"
-            _ = enqueueInAppOccurrence(label: alarm.label, mode: alarm.mode, date: next, repeatDays: alarm.repeatWeekdays, title: title)
+            _ = enqueueInAppOccurrence(label: alarm.label, mode: alarm.mode, date: next, repeatDays: alarm.repeatWeekdays, title: title, taskID: alarm.taskID, kind: alarm.kind)
         }
 
         saveAlarms()
@@ -717,7 +1278,7 @@ final class AlarmEngine: NSObject, ObservableObject, UNUserNotificationCenterDel
             let minute = components.minute ?? 0
             if let next = nextRepeatingDate(hour: hour, minute: minute, weekdays: alarm.repeatWeekdays, after: alarm.date.addingTimeInterval(1)) {
                 let title = "闹钟 \(String(format: "%02d:%02d", hour, minute))"
-                _ = enqueueInAppOccurrence(label: alarm.label, mode: alarm.mode, date: next, repeatDays: alarm.repeatWeekdays, title: title)
+                _ = enqueueInAppOccurrence(label: alarm.label, mode: alarm.mode, date: next, repeatDays: alarm.repeatWeekdays, title: title, taskID: alarm.taskID, kind: alarm.kind)
             }
         }
     }

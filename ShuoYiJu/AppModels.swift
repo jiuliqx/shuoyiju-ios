@@ -78,6 +78,144 @@ struct AIPlan: Decodable {
     let actions: [AIAction]
 }
 
+/// 任务分类：闹钟、定时、提醒。
+enum TaskKind: String, Codable, CaseIterable, Identifiable, Equatable {
+    case alarm
+    case timer
+    case reminder
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .alarm: return "闹钟"
+        case .timer: return "定时"
+        case .reminder: return "提醒"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .alarm: return "alarm"
+        case .timer: return "timer"
+        case .reminder: return "bell"
+        }
+    }
+}
+
+/// 可管理的任务记录。既保存调度参数，也记录当前是否开启和最近一次排定的时间。
+struct TaskRecord: Codable, Identifiable, Equatable {
+    var id: String
+    var kind: TaskKind
+    var label: String
+    var note: String?
+    var mode: AlarmMode
+    var enabled: Bool
+    var createdAt: Date
+    var updatedAt: Date
+
+    // 闹钟参数
+    var hour: Int?
+    var minute: Int?
+    /// 1 = 周一 ... 7 = 周日；空数组表示一次性。
+    var repeatWeekdays: [Int]
+    /// 一次性闹钟的具体日期；重复闹钟为 nil。
+    var fixedDate: Date?
+
+    // 定时参数
+    var durationSeconds: Int?
+
+    // 提醒参数
+    var reminderDate: Date?
+
+    /// 一次性任务/计时/提醒下一次触发时间；重复闹钟的显示时间由时间规则计算。
+    var nextFireDate: Date?
+
+    /// 本任务在通知中心里的请求标识；应用内/来电式任务由 engine 通过 taskID 查找。
+    var notificationIDs: [String]
+
+    init(
+        id: String = UUID().uuidString,
+        kind: TaskKind,
+        label: String,
+        note: String? = nil,
+        mode: AlarmMode,
+        enabled: Bool = true,
+        createdAt: Date = Date(),
+        updatedAt: Date = Date(),
+        hour: Int? = nil,
+        minute: Int? = nil,
+        repeatWeekdays: [Int] = [],
+        fixedDate: Date? = nil,
+        durationSeconds: Int? = nil,
+        reminderDate: Date? = nil,
+        nextFireDate: Date? = nil,
+        notificationIDs: [String] = []
+    ) {
+        self.id = id
+        self.kind = kind
+        self.label = label
+        self.note = note
+        self.mode = mode
+        self.enabled = enabled
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.hour = hour
+        self.minute = minute
+        self.repeatWeekdays = repeatWeekdays
+        self.fixedDate = fixedDate
+        self.durationSeconds = durationSeconds
+        self.reminderDate = reminderDate
+        self.nextFireDate = nextFireDate
+        self.notificationIDs = notificationIDs
+    }
+
+    var isRepeating: Bool {
+        !repeatWeekdays.isEmpty
+    }
+
+    /// 重复闹钟在 `now` 之后的下一次触发时间。
+    func nextRepeatingOccurrence(after now: Date = Date()) -> Date? {
+        guard kind == .alarm, let hour = hour, let minute = minute, !repeatWeekdays.isEmpty else { return nil }
+        let calendar = Calendar.current
+        var best: Date?
+        for day in repeatWeekdays {
+            var components = DateComponents()
+            components.hour = hour
+            components.minute = minute
+            components.weekday = day == 7 ? 1 : day + 1
+            if let date = calendar.nextDate(after: now, matching: components, matchingPolicy: .nextTime) {
+                if best == nil || date < best! { best = date }
+            }
+        }
+        return best
+    }
+
+    /// 当前用于展示的“下一次”时间。
+    func displayNextDate(now: Date = Date()) -> Date? {
+        if kind == .alarm && isRepeating {
+            return nextRepeatingOccurrence(after: now)
+        }
+        return nextFireDate
+    }
+
+    var repeatDescription: String {
+        if repeatWeekdays.isEmpty { return "" }
+        if repeatWeekdays.count == 7 { return "每天" }
+        if repeatWeekdays == [1, 2, 3, 4, 5] { return "工作日" }
+        if repeatWeekdays == [6, 7] { return "周末" }
+        let names = ["一", "二", "三", "四", "五", "六", "日"]
+        return "每周" + repeatWeekdays.map { names[$0 - 1] }.joined(separator: "、")
+    }
+
+    var durationDescription: String {
+        let total = max(0, durationSeconds ?? 0)
+        if total < 60 { return "\(total) 秒" }
+        if total % 60 == 0 { return "\(total / 60) 分钟" }
+        return "\(total / 60) 分 \(total % 60) 秒"
+    }
+}
+
 /// 由本 App 的「应用内响铃 / 来电式」引擎管理的待触发闹钟。
 struct ScheduledAlarm: Codable, Identifiable, Equatable {
     let id: String
@@ -88,6 +226,32 @@ struct ScheduledAlarm: Codable, Identifiable, Equatable {
     let repeatWeekdays: [Int]
     let silentNotificationID: String?
     let backupNotificationID: String?
+    /// 关联到 TaskRecord 的 id。
+    var taskID: String?
+    /// 关联任务的分类。
+    var kind: TaskKind?
+
+    init(
+        id: String,
+        date: Date,
+        label: String,
+        mode: AlarmMode,
+        repeatWeekdays: [Int],
+        silentNotificationID: String?,
+        backupNotificationID: String?,
+        taskID: String? = nil,
+        kind: TaskKind? = nil
+    ) {
+        self.id = id
+        self.date = date
+        self.label = label
+        self.mode = mode
+        self.repeatWeekdays = repeatWeekdays
+        self.silentNotificationID = silentNotificationID
+        self.backupNotificationID = backupNotificationID
+        self.taskID = taskID
+        self.kind = kind
+    }
 }
 
 /// 展示给用户的一条执行结果。

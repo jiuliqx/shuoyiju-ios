@@ -48,6 +48,7 @@ struct ContentView: View {
                         if let plan = home.plan {
                             resultCard(plan)
                         }
+                        TaskOverviewView()
                         footer
                     }
                     .padding(.horizontal, 20)
@@ -304,7 +305,7 @@ struct ContentView: View {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "info.circle")
                     .font(.caption)
-                Text("AI 可能理解错时间，设置后请在「设置 → 管理已设定的闹钟/提醒」里核对。")
+                Text("AI 可能理解错时间，设置后可以在首页下方或「设置 → 管理我的任务」里核对。")
                     .font(.caption)
                     .fixedSize(horizontal: false, vertical: true)
             }
