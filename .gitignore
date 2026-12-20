@@ -1,0 +1,18 @@
+# XcodeGen 生成物
+*.xcodeproj/
+!ShuoYiJu.xcodeproj/project.pbxproj
+
+# 构建产物
+build/
+build-ios/
+DerivedData/
+Payload/
+*.ipa
+*.zip
+*.xcarchive
+
+# macOS
+.DS_Store
+
+# 本地密钥（正常不会出现，防手滑）
+Secrets.xcconfig
