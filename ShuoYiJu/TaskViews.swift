@@ -313,12 +313,13 @@ struct EditTaskView: View {
         let minute = task.minute ?? calendar.component(.minute, from: baseDate)
         _label = State(initialValue: task.label)
         _time = State(initialValue: calendar.date(bySettingHour: hour, minute: minute, second: 0, of: Date()) ?? Date())
-        _date = State(initialValue: baseDate)
+        _date = State(initialValue: max(baseDate, Date()))
         _repeatDays = State(initialValue: Set(task.repeatWeekdays))
         let duration = task.durationSeconds ?? 60
         _minutes = State(initialValue: duration / 60)
         _seconds = State(initialValue: duration % 60)
-        _reminderDate = State(initialValue: task.reminderDate ?? Date().addingTimeInterval(300))
+        let storedReminder = task.reminderDate ?? Date().addingTimeInterval(300)
+        _reminderDate = State(initialValue: storedReminder > Date() ? storedReminder : Date().addingTimeInterval(300))
         _note = State(initialValue: task.note ?? "")
     }
 

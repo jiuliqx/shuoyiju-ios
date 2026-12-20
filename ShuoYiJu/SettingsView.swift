@@ -136,7 +136,7 @@ struct SettingsView: View {
 
     private var aboutSection: some View {
         Section("关于") {
-            LabeledContent("版本", value: "1.0.0")
+            LabeledContent("版本", value: "1.1.0")
             Text("本 App 不会把你的需求发送给 DeepSeek 以外的服务器；API Key 存在钥匙串。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
