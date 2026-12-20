@@ -25,7 +25,8 @@ final class CallKitManager: NSObject, CXProviderDelegate {
     private func makeProvider() -> CXProvider {
         if let provider = provider { return provider }
 
-        let configuration = CXProviderConfiguration(localizedName: "说一句")
+        let configuration = CXProviderConfiguration()
+        configuration.localizedName = "说一句"
         configuration.supportsVideo = false
         configuration.maximumCallsPerCallGroup = 1
         configuration.maximumCallGroups = 1
@@ -57,7 +58,6 @@ final class CallKitManager: NSObject, CXProviderDelegate {
         update.supportsGrouping = false
         update.supportsUngrouping = false
         update.supportsDTMF = false
-        update.supportsVideo = false
         update.hasVideo = false
 
         makeProvider().reportNewIncomingCall(with: newUUID, update: update) { [weak self] error in
