@@ -1227,6 +1227,7 @@ final class AlarmEngine: NSObject, ObservableObject, UNUserNotificationCenterDel
 
         armTimer()
         syncAudioSession()
+        markExpiredTasks()
     }
 
     /// 当前闹钟结束后，依次触发之前排队的到期闹钟。
@@ -1486,6 +1487,9 @@ final class AlarmEngine: NSObject, ObservableObject, UNUserNotificationCenterDel
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
+        onMain { [weak self] in
+            self?.markExpiredTasks()
+        }
         let kind = notification.request.content.userInfo[UserInfoKey.kind] as? String ?? ""
         if kind == "silent" || kind == "backup" {
             // 静音通知只是给锁屏显示用；备用通知只应在 App 不在前台时兜底。
